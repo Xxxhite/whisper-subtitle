@@ -111,6 +111,15 @@ In Japanese stereo tracks, the same models can also check repeated sound effects
 in longer gaps when activity is concentrated in one channel. Both models must
 agree on the repeated sound and its timing before the app adds a subtitle.
 
+Broad gap recovery uses VAD to locate possible speech. Each proposed line must
+overlap that evidence as well as pass the decoder checks. The quality report
+records a separate finding for detected activity with unresolved wording and
+for proposed wording without enough voice activity at its timestamp. VAD can
+miss whispers or respond to non-speech sounds, so these findings include the
+time range for listening. The shorter, two-model review paths keep using their
+own evidence. Completed gap reviews are reused. An incomplete legacy gap review
+rebuilds its VAD evidence and continues at its saved window.
+
 ### Models and GPU libraries
 
 Missing Whisper models download from Hugging Face to `download_root`. A complete
@@ -214,10 +223,36 @@ Top-level settings:
 Use `--sounds keep` to keep repeated sound entries separate. With `--report`,
 the application writes a UTF-8 `.quality.csv` containing review findings; see
 [report usage](DICTIONARY.md#optional-quality-report).
+The CSV can show the original and proposed wording for local re-listening, and
+the text before and after an automatic translation rewrite. Older cache entries
+may only contain the accepted text. Explicit dictionary post-rules are reported
+with their rule IDs. Their output is distinct from the model response checked
+for retry decisions. The report identifies human review entries that did not
+match the current task's text or timing, and saved gap patches missing from the
+final export.
+
+`--original` uses the existing source export before the run's audio review.
+Some legacy caches reconstruct it from per-entry backups and include recovered
+lines. `--raw` uses the first-pass snapshot saved on new transcriptions and
+skips the export when an older cache lacks it. `--reviewed` exports the
+nonempty prepared source after translation completes, with reviewed or fragment
+timing where available. This includes cached, human-translated and locally
+rendered numeric entries. Human gap patches applied during final subtitle
+cleanup and lines with no reliable wording are visible in the report or final
+output. `--transcribe-only` can also export `.raw.*` and stops before review.
 
 SRT records start and end times. LRC uses sentence-level timestamps and blank
-entries for gaps and the end. Manual edits to exported subtitles stay in those
-files; future runs read the cached transcript and translations.
+entries for gaps and the end. Future runs read the cached transcript and
+translations. The default `.zh.*` and legacy `.original.*` outputs can be
+regenerated at the same path, with a message when the file content changes.
+`.raw.*` and `.reviewed.*` keep existing files. Use a separate `--output-dir`
+to compare runs or preserve hand-edited exports.
+
+`--profile` prints inclusive wall time and counts for each review step, model
+loads and inference, actual audio decodes, review window requests, and
+translation requests and retry waits. Nested timers overlap. Compare fresh runs
+with the same audio and settings for inference measurements, and compare
+resumed runs separately.
 
 ## Paths and caching
 
@@ -240,5 +275,10 @@ progress as they run. The same command resumes completed work.
 | Output format/directory, quiet mode, vocal export, or repeated-sound grouping | Reuse recognition and translation |
 
 `--retranslate` requests fresh translations using the current transcript.
-`--force-transcribe` resets recognition and translation for that task. Backups
-and review evidence stay in the task directory for inspection.
+After an interruption, the same option and translation settings continue the
+refresh from its saved progress. A completed refresh clears the pending marker.
+`--force-transcribe` resets recognition and translation for that task when the
+new transcription succeeds. The previous task is saved alongside `task.json`
+before a new recognition result or translation signature replaces it. Compare
+or restore progress using a copy of the task directory.
+Two subtitle runs for the same media cannot write the same task concurrently.

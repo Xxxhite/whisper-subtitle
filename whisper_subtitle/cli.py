@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import copy
+import errno
 import getpass
 import hashlib
 import json
@@ -15,8 +17,10 @@ import sys
 import threading
 import time
 from urllib import error, parse, request
+from uuid import uuid4
 
 from .dictionary_rules import DictionaryError, RuleBook, batch_glossary, source_text
+from .profiling import measure, profile_run, timed
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,22 +112,63 @@ def build_api_prompt(language: str) -> str:
 
 
 def atomic_text(path: Path, text: str) -> None:
+    _atomic_write(path, text)
+
+
+def _atomic_write(path: Path, data: str | bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    for attempt in range(6):
-        try:
-            temporary.replace(path)
-            break
-        except PermissionError as exc:
-            # Windows readers (including indexing software) can briefly block replacement.
-            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
-                raise
-            time.sleep(.05 * 2 ** attempt)
+    temporary = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    try:
+        if isinstance(data, bytes):
+            temporary.write_bytes(data)
+        else:
+            temporary.write_text(data, encoding="utf-8")
+        for attempt in range(6):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError as exc:
+                # Windows readers (including indexing software) can briefly block replacement.
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                    raise
+                time.sleep(.05 * 2 ** attempt)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def save_json(path: Path, data: dict) -> None:
     atomic_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def archive_task(path: Path, reason: str) -> None:
+    if not path.exists():
+        return
+    previous = path.read_bytes()
+    digest = hashlib.sha256(previous).hexdigest()
+    backup = path.with_name(f"task.before-{reason}-{digest}.json")
+    if not backup.exists():
+        _atomic_write(backup, previous)
+        print(f"Previous task saved: {backup}", flush=True)
+
+
+@contextmanager
+def task_lock(cache_path: Path):
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file in place so concurrent processes open the same file.
+    with cache_path.with_suffix(".lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            raise AppError("This task is already running for the same media. Try again when it finishes.") from exc
+        yield
 
 
 def fingerprint(data: object) -> str:
@@ -414,6 +459,7 @@ def asr_settings(config: dict) -> dict:
     }
 
 
+@timed("initial transcription")
 def transcribe(source: Path, config: dict) -> tuple[list[dict], str]:
     prepare_local_runtime()
     try:
@@ -439,11 +485,12 @@ def transcribe(source: Path, config: dict) -> tuple[list[dict], str]:
     else:
         print(f"Checking model cache; missing files will be downloaded to: {resolve_setting(config['download_root'])}", flush=True)
     try:
-        model = WhisperModel(
-            model_name, device=device, compute_type=compute,
-            download_root=str(resolve_setting(config["download_root"])),
-            local_files_only=is_local,
-        )
+        with measure("initial model loads"):
+            model = WhisperModel(
+                model_name, device=device, compute_type=compute,
+                download_root=str(resolve_setting(config["download_root"])),
+                local_files_only=is_local,
+            )
         iterator, info = model.transcribe(
             str(source),
             language=None if config["language"] == "auto" else config["language"],
@@ -494,6 +541,7 @@ def api_endpoint(base_url: str) -> str:
     return base_url if parts.path.endswith("/chat/completions") else base_url + "/chat/completions"
 
 
+@timed("translation API requests")
 def call_api(endpoint: str, key: str, model: str, messages: list[dict], timeout: int) -> str:
     body = json.dumps({"model": model, "messages": messages, "stream": False}, ensure_ascii=False).encode("utf-8")
     req = request.Request(endpoint, data=body, headers={
@@ -634,8 +682,11 @@ def translate_with_sakura(cache: dict, cache_path: Path, config: dict, converter
                     try:
                         source_lines = [source_text(s) for s in pending]
                         glossary = "\n".join(value for value in (config["sakura"]["glossary"].strip(), batch_glossary(pending)) if value)
-                        from .translation_checks import context_for, normalize_contextual_actions
+                        from .translation_checks import context_for, normalize_model_translation
                         contexts = [context_for(segment, segments) for segment in pending]
+                        rewrites = getattr(server, "translation_rewrites", None)
+                        rewrites = rewrites if isinstance(rewrites, dict) else {}
+                        rewrites.clear()
                         translated = server.translate(source_lines, history, glossary, attempt=attempt,
                                                       source_context=contexts[0] if len(pending) == 1 else contexts)
                         if len(pending) > 1 and len(translated) != len(pending):
@@ -646,10 +697,18 @@ def translate_with_sakura(cache: dict, cache_path: Path, config: dict, converter
                             raise SakuraError("Sakura returned no translated lines.")
                         if len(pending) == 1:
                             translated = [clean_text(" ".join(translated))]
-                        translated = [normalize_contextual_actions(source, text, context)
+                        originals = translated
+                        normalized = [normalize_model_translation(source, text, context)
                                       for source, text, context in zip(source_lines, translated, contexts)]
+                        translated = [text for text, _ in normalized]
                         validate_translations(source_lines, translated, source_context=contexts)
-                        for segment, text in zip(pending, translated):
+                        for segment, source, raw, (text, changes) in zip(
+                                pending, source_lines, originals, normalized):
+                            changes = rewrites.get((source, raw), []) + changes
+                            if changes:
+                                segment["translation_rewrites"] = changes
+                            else:
+                                segment.pop("translation_rewrites", None)
                             config["_rulebook"].store(segment, converter.convert(text), cache["language"])
                             segment.pop("needs_audio_review", None)
                         save_json(cache_path, cache)
@@ -670,11 +729,13 @@ def translate_with_sakura(cache: dict, cache_path: Path, config: dict, converter
                             raise
                         delay = min(2 ** attempt, 8)
                         progress.message(f"{exc}; retrying in {delay} seconds.")
-                        time.sleep(delay)
+                        with measure("translation retry waits"):
+                            time.sleep(delay)
     except (SakuraError, OSError) as exc:
         raise AppError(f"Sakura translation paused: {exc}. Progress was saved; run the same command to resume.") from exc
 
 
+@timed("translation stage")
 def translate(cache: dict, cache_path: Path, config: dict, retranslate: bool) -> None:
     try:
         from opencc import OpenCC
@@ -720,9 +781,12 @@ def translate(cache: dict, cache_path: Path, config: dict, retranslate: bool) ->
                 history = [s.get("model_zh", s.get("zh", "")) for s in segments[max(0, index - options["context_lines"]):index]
                            if not s.get("translation_fragment") and not s.get("review_uncertainty")]
                 context = context_for(segment, segments)
+                candidates = [segment.get("model_zh", segment["zh"])]
+                if not segment.get("translation_fragment") and not segment.get("rule_matches", {}).get("post"):
+                    if segment["zh"] != candidates[0]:
+                        candidates.append(segment["zh"])
                 if any(is_invalid_translation(text, source_text(segment), history=history, source_context=context)
-                       for text in ([segment.get("model_zh", segment["zh"])] if segment.get("translation_fragment")
-                                    else (segment.get("model_zh", segment["zh"]), segment["zh"]))):
+                       for text in candidates):
                     rejected.append(segment["id"])
             if rejected or cache.get("translation_signature") != fingerprint(signature_data):
                 # Save an exact copy before repairing a completed or partial legacy cache.
@@ -733,16 +797,25 @@ def translate(cache: dict, cache_path: Path, config: dict, retranslate: bool) ->
                     if segment["id"] in rejected:
                         segment.pop("zh")
                         segment.pop("model_zh", None)
+                        segment.pop("translation_rewrites", None)
                 cache["translation_signature"] = fingerprint(signature_data)
                 save_json(cache_path, cache)
                 if rejected:
                     print(f"Discarded {len(rejected)} invalid translations; retrying those entries. Cache backup: {backup}", flush=True)
     signature = fingerprint(signature_data)
-    if retranslate or cache.get("translation_signature") != signature:
+    restarting = retranslate and cache.get("retranslate_pending") != signature
+    if restarting or cache.get("translation_signature") != signature:
+        if cache.get("translation_signature") is not None:
+            archive_task(cache_path, "retranslate" if restarting else "translation-settings")
         for segment in cache["segments"]:
             segment.pop("zh", None)
             segment.pop("model_zh", None)
+            segment.pop("translation_rewrites", None)
         cache["translation_signature"] = signature
+        if retranslate:
+            cache["retranslate_pending"] = signature
+        else:
+            cache.pop("retranslate_pending", None)
         save_json(cache_path, cache)
     try:
         book = RuleBook.load(resolve_setting(config["dictionary_file"]), cleanup=config["format_cleanup"])
@@ -753,9 +826,16 @@ def translate(cache: dict, cache_path: Path, config: dict, retranslate: bool) ->
     segments = eligible_segments(cache)
     if options['backend'] == 'api':
         from .source_checks import artifact
-        from .translation_checks import meaning_errors, context_for
-        rejected = [s for s in segments if s.get('zh') and not s.get('human_reviewed') and s.get('translation_fragment', {}).get('mode') != 'unclear' and
-                    (artifact(s['zh']) or meaning_errors(source_text(s), s['zh'], context_for(s, segments)))]
+        from .translation_checks import blocking_meaning_errors, context_for
+        rejected = []
+        for segment in segments:
+            if not segment.get("zh") or segment.get("human_reviewed") or segment.get("translation_fragment", {}).get("mode") == "unclear":
+                continue
+            target = segment["zh"]
+            if segment.get("rule_matches", {}).get("post"):
+                target = segment.get("model_zh", target)
+            if artifact(target) or blocking_meaning_errors(source_text(segment), target, context_for(segment, segments)):
+                rejected.append(segment)
         if rejected:
             backup = cache_path.with_name('task.before-translation-review-v1.json')
             if not backup.exists():
@@ -763,6 +843,7 @@ def translate(cache: dict, cache_path: Path, config: dict, retranslate: bool) ->
             for segment in rejected:
                 segment.pop('zh', None)
                 segment.pop('model_zh', None)
+                segment.pop('translation_rewrites', None)
             print(f"Translation checks: refreshing {len(rejected)} affected entries.", flush=True)
     from .counting import apply_translations
     numeric = apply_translations(cache, book)
@@ -773,7 +854,9 @@ def translate(cache: dict, cache_path: Path, config: dict, retranslate: bool) ->
         print(f"Dictionary input changes: refreshing {refreshed} affected entries.", flush=True)
     if cache["language"] == "zh":
         for segment in segments:
-            book.store(segment, converter.convert(source_text(segment)), cache["language"])
+            if not segment.get("human_reviewed"):
+                book.store(segment, converter.convert(source_text(segment)), cache["language"])
+        cache.pop("retranslate_pending", None)
         save_json(cache_path, cache)
         print("Converted the Chinese transcript to Simplified Chinese locally.", flush=True)
         for segment in segments:
@@ -782,6 +865,8 @@ def translate(cache: dict, cache_path: Path, config: dict, retranslate: bool) ->
     backend = "Sakura" if options["backend"] == "sakura" else "API"
     with TranslationProgress(segments, config.get("quiet", False), backend) as progress:
         translate_segments(cache, cache_path, config, converter, api_prompt, progress)
+    if cache.pop("retranslate_pending", None) is not None:
+        save_json(cache_path, cache)
 
 
 def translate_segments(cache: dict, cache_path: Path, config: dict, converter, api_prompt: str, progress: TranslationProgress) -> None:
@@ -862,18 +947,20 @@ def translate_segments(cache: dict, cache_path: Path, config: dict, converter, a
                         if contains_emoji(translated[segment["id"]]) and not contains_emoji(source_text(segment)):
                             continue
                         from .source_checks import artifact
-                        from .translation_checks import meaning_errors, context_for
-                        from .translation_checks import normalize_contextual_actions, normalize_participants
+                        from .translation_checks import blocking_meaning_errors, context_for, normalize_model_translation
                         source = source_text(segment)
                         context = context_for(segment, segments)
-                        translated[segment['id']] = normalize_contextual_actions(
-                            source, normalize_participants(source, translated[segment['id']]), context)
-                        if artifact(translated[segment['id']]) or meaning_errors(source, translated[segment['id']], context):
+                        text, changes = normalize_model_translation(source, translated[segment['id']], context)
+                        if artifact(text) or blocking_meaning_errors(source, text, context):
                             continue
-                        if is_untranslated_japanese(source_text(segment), translated[segment["id"]]):
+                        if is_untranslated_japanese(source, text):
                             segment["needs_audio_review"] = True
                             continue
-                        config["_rulebook"].store(segment, converter.convert(translated[segment["id"]]), cache["language"])
+                        if changes:
+                            segment["translation_rewrites"] = changes
+                        else:
+                            segment.pop("translation_rewrites", None)
+                        config["_rulebook"].store(segment, converter.convert(text), cache["language"])
                         segment.pop("needs_audio_review", None)
                 save_json(cache_path, cache)
                 for segment in pending:
@@ -888,7 +975,8 @@ def translate_segments(cache: dict, cache_path: Path, config: dict, converter, a
                     raise AppError(f"Translation paused: {exc}. Progress was saved; run the same command to resume.") from exc
                 delay = min(2 ** attempt, 8)
                 progress.message(f"{exc}; retrying in {delay} seconds.")
-                time.sleep(delay)
+                with measure("translation retry waits"):
+                    time.sleep(delay)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -915,23 +1003,45 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, help="subtitle output directory; defaults to the input file's directory")
     parser.add_argument("--format", choices=["lrc", "srt", "all"], default="lrc", help="output format: lrc (default), srt, or all (both formats)")
     parser.add_argument("--original", action="store_true", help="also export source-language subtitles in the selected format")
+    parser.add_argument("--raw", action="store_true", help="export verified first-pass ASR as <stem>.raw.* when available")
+    parser.add_argument("--reviewed", action="store_true", help="export the prepared source text as <stem>.reviewed.* after translation setup")
+    parser.add_argument("--profile", action="store_true", help="print per-stage elapsed time and operation counts")
     parser.add_argument("--transcribe-only", action="store_true", help="export only the original transcript, using LRC by default")
     parser.add_argument("--force-transcribe", action="store_true", help="transcribe again and reset this task's translation cache")
     parser.add_argument("--retranslate", action="store_true", help="translate again using the existing transcript")
     return parser
 
 
-def export_subtitles(segments: list[dict], destination: Path, stem: str, field: str, formats: list[str]) -> None:
-    suffix = "original" if field == "text" else "zh"
-    label = "Original subtitles" if field == "text" else "Chinese subtitles"
+def export_subtitles(segments: list[dict], destination: Path, stem: str, field: str, formats: list[str],
+                     *, stage: str | None = None) -> None:
+    suffix = stage or ("original" if field == "text" else "zh")
+    label = {"raw": "Initial ASR", "reviewed": "Prepared source", "original": "Original subtitles",
+             "zh": "Chinese subtitles"}[suffix]
     for format_name in formats:
         text = render_lrc(segments, field) if format_name == "lrc" else render_srt(segments, field)
         path = destination / f"{stem}.{suffix}.{format_name}"
-        atomic_text(path, text)
+        if stage:
+            destination.mkdir(parents=True, exist_ok=True)
+            try:
+                with path.open("x", encoding="utf-8") as output:
+                    output.write(text)
+            except FileExistsError:
+                print(f"Kept existing {label.lower()}: {path}. Choose another --output-dir to export again.", flush=True)
+                continue
+        else:
+            if path.exists() and path.read_text(encoding="utf-8", errors="replace") != text:
+                print(f"Updating existing subtitle: {path}", flush=True)
+            atomic_text(path, text)
         print(f"{label}: {path}", flush=True)
 
 
 def run(args: argparse.Namespace) -> Path:
+    from .audio_review import reuse_review_audio
+    with profile_run(args.profile), reuse_review_audio():
+        return _run(args)
+
+
+def _run(args: argparse.Namespace) -> Path:
     if not args.config.exists() and args.config.resolve() != (ROOT / "config.json").resolve():
         raise AppError(f"Configuration file not found: {args.config}")
     config = read_config(args.config)
@@ -939,8 +1049,10 @@ def run(args: argparse.Namespace) -> Path:
     if args.dictionary is not None:
         config["dictionary_file"] = str(args.dictionary.expanduser().resolve())
     if (args.terms or args.add_terms) and (args.transcribe_only or args.force_transcribe or args.retranslate
-                                         or args.original or args.report or args.separate or args.vocals):
+                                         or args.original or args.raw or args.reviewed or args.report or args.separate or args.vocals):
         raise AppError("Use --terms / --add-terms separately from subtitle processing options.")
+    if args.transcribe_only and args.reviewed:
+        raise AppError("--reviewed requires the translation workflow. --transcribe-only stops before audio review.")
     if args.add_terms is not None:
         if args.input is not None:
             raise AppError("Use --add-terms with a candidate JSON path, without a media argument.")
@@ -992,6 +1104,12 @@ def run(args: argparse.Namespace) -> Path:
     cache_path = ROOT / ".cache" / file_hash / "task.json"
     if args.terms:
         return generate_terms(source, cache_path, destination, config, file_hash)
+    with task_lock(cache_path):
+        return run_task(args, config, source, destination, cache_path, file_hash, implicit_language)
+
+
+def run_task(args: argparse.Namespace, config: dict, source: Path, destination: Path, cache_path: Path,
+             file_hash: str, implicit_language: bool) -> Path:
     settings = asr_settings(config)
     recognition_source = source
     if config["separation"]["enabled"]:
@@ -999,7 +1117,8 @@ def run(args: argparse.Namespace) -> Path:
         try:
             policy = separation_settings(config["separation"], ROOT)
             settings["preprocessing"] = policy
-            recognition_source = separate(source, cache_path.parent, policy)
+            with measure("vocal separation"):
+                recognition_source = separate(source, cache_path.parent, policy)
             if config["separation"]["export_vocals"]:
                 vocal_path = destination / f"{source.stem}.vocals.wav"
                 if vocal_path.resolve() == source:
@@ -1014,9 +1133,16 @@ def run(args: argparse.Namespace) -> Path:
             print_sentence(segment, "text", config.get("quiet", False))
     else:
         cache["segments"], cache["language"] = transcribe(recognition_source, config)
+        cache["raw_segments"] = [{key: row[key] for key in ("id", "start", "end", "text")} for row in cache["segments"]]
         cache["recognition_complete"] = True
+        archive_task(cache_path, "recognition")
         save_json(cache_path, cache)
     formats = ["lrc", "srt"] if args.format == "all" else [args.format]
+    if args.raw:
+        if "raw_segments" in cache:
+            export_subtitles(cache["raw_segments"], destination, source.stem, "text", formats, stage="raw")
+        else:
+            print("Exact initial ASR is unavailable in this legacy cache. The --original export remains available.", flush=True)
     if args.transcribe_only or args.original:
         from .transcript_refinement import original_segments
         export_subtitles(original_segments(cache), destination, source.stem, "text", formats)
@@ -1026,21 +1152,23 @@ def run(args: argparse.Namespace) -> Path:
                 from .audio_review import review_gaps, review_task
                 from .transcript_refinement import refine, trim_word_padding, upgrade_splits
                 from .short_speech import review_short_speech
+                from .alignment_review import review_alignment
+                from .weak_sequence import review_weak_sequences
+                from .sound_review import review_sounds
+                from .count_review import review_counts
                 try:
-                    upgrade_splits(cache, cache_path, config)
-                    from .alignment_review import review_alignment
-                    review_alignment(recognition_source, cache, cache_path, config)
-                    review_gaps(recognition_source, cache, cache_path, config)
-                    review_task(recognition_source, cache, cache_path, config)
-                    refine(recognition_source, cache, cache_path, config)
-                    trim_word_padding(cache, cache_path, source=recognition_source)
-                    from .weak_sequence import review_weak_sequences
-                    review_weak_sequences(recognition_source, cache, cache_path, config)
-                    review_short_speech(recognition_source, cache, cache_path, config)
-                    from .sound_review import review_sounds
-                    review_sounds(recognition_source, cache, cache_path, config)
-                    from .count_review import review_counts
-                    review_counts(recognition_source, cache, cache_path, config)
+                    with measure("review split upgrade"):
+                        upgrade_splits(cache, cache_path, config)
+                    for label, review in (
+                        ("alignment", review_alignment), ("gaps", review_gaps), ("source", review_task),
+                        ("refinement", refine), ("weak sequence", review_weak_sequences),
+                        ("short speech", review_short_speech), ("sounds", review_sounds), ("counts", review_counts),
+                    ):
+                        with measure("review " + label):
+                            review(recognition_source, cache, cache_path, config)
+                        if review is refine:
+                            with measure("review padding"):
+                                trim_word_padding(cache, cache_path, source=recognition_source)
                 except (OSError, RuntimeError, ValueError) as exc:
                     raise AppError(f"Audio review failed: {exc}. Completed results were saved.") from exc
             try:
@@ -1050,6 +1178,19 @@ def run(args: argparse.Namespace) -> Path:
                 if pass_number == 0 and config["review_audio"] and any(s.get("needs_audio_review") for s in cache["segments"]):
                     continue
                 raise
+        if args.reviewed:
+            from .subtitle_processing import eligible_segments
+            prepared = []
+            for row in eligible_segments(cache):
+                if source_text(row):
+                    fragment = row.get("translation_fragment", {})
+                    start, end = row.get("reviewed_speech_span") or (row["start"], row["end"])
+                    prepared.append(dict(start=fragment.get("start", start), end=fragment.get("end", end),
+                                         text=source_text(row)))
+            if prepared:
+                export_subtitles(prepared, destination, source.stem, "text", formats, stage="reviewed")
+            else:
+                print("No prepared source text to export.", flush=True)
         from .subtitle_processing import prepare_subtitles
         final_segments = prepare_subtitles(cache["segments"], merge_sounds=config["merge_repeated_sounds"],
                                           minimum=config["minimum_subtitle_seconds"],

@@ -64,6 +64,35 @@ needed. GPU libraries and optional Sakura/separation resources are configured
 separately; see [runtime/README.md](../runtime/README.md).
 For configuration options and cache behavior, see [CONFIGURATION.md](CONFIGURATION.md).
 
+## Compare a reviewed sample
+
+Keep audio, references, and the comparison output local. The comparison script
+reads task JSON and a human-reviewed cue list and prints JSON to standard output.
+It does not modify the task or send text to a translation service.
+
+```powershell
+python scripts/evaluate_reviewed.py review.json before/task.json after/task.json --stage prepared > comparison.json
+```
+
+Use a JSON array with the same structure as the existing `reviewed_lines` records.
+For an independent sample, use `kind: "speech"` with `start`, `end`, and `source`,
+or `kind: "no_speech"` with a start and end confirmed by listening. A speech cue
+can include `required_terms` to check known words such as negatives, `numbers` for
+expected Arabic-digit repetitions, and `zh` for a human-confirmed translation.
+For a confirmed speech interval the report includes start/end deltas. A reviewed
+entry without a known interval matches by ID, so use it with snapshots from the
+same recognition run.
+
+`--stage raw` checks the exact first-pass snapshot when present. With a verified
+pre-review backup from an older run, use `--stage asr` to read its segments as
+saved. The prepared comparison checks cached wording and times before final
+subtitle grouping and duration adjustment. A cue can overlap multiple rows.
+Inspect those candidates and listen to the interval before interpreting an
+exact match or a missing match. Exact text matches are a diagnostic for the
+selected cues. Human listening remains the basis for judging muffled words,
+sound versus speech, and semantic equivalents in translation. Use any official
+translation separately as a translation reference.
+
 ## Review repository changes
 
 ```powershell

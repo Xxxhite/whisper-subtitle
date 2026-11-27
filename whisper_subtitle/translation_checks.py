@@ -30,27 +30,37 @@ def climax_with_partner(source: str, context: str) -> bool:
             and not re.search(r'学校|会社|病院|公園|駅|旅行|作業|計画|試験|仕事|上手く|うまく', source))
 
 
-def normalize_contextual_actions(source: str, target: str, context: str) -> str:
+def normalize_contextual_actions(source: str, target: str, context: str, *, changes: list[dict] | None = None) -> str:
     """Preserve actions and their participants when the source fixes their meaning."""
+    def apply(reason, updated):
+        nonlocal target
+        if changes is not None and target != updated:
+            changes.append({"reason": reason, "before": target, "after": updated})
+        target = updated
+
     if '<partial_asr/>' in context and source.endswith('だけで'):
-        target = re.sub(r'^(?:只是|仅仅是|仅是|只)(.+?)(?:而已|罢了)[。.…\s]*$', r'光是\1就……', target)
+        apply("unfinished_condition", re.sub(r'^(?:只是|仅仅是|仅是|只)(.+?)(?:而已|罢了)[。.…\s]*$', r'光是\1就……', target))
     if '<partial_asr/>' in context and re.match(r'に(?:注|そそ)ぐ', source):
-        target = re.sub(r'(?:倾[泻泄]|喷涌|奔涌)而出', '往……里倒', target)
+        apply("destination_in_partial_speech", re.sub(r'(?:倾[泻泄]|喷涌|奔涌)而出', '往……里倒', target))
     if '<partial_asr/>' in context and re.fullmatch(r'一緒(?:だよ|です|だね)?[。…]*', source):
-        target = re.sub(r'^(?:我[们倆俩]|咱[们倆俩]|你和我|我和你)(?=在一起)', '', target)
+        apply("omitted_companionship_participants", re.sub(r'^(?:我[们倆俩]|咱[们倆俩]|你和我|我和你)(?=在一起)', '', target))
     if '<together_sense/>' in context:
-        target = re.sub(r'^(?:是)?(?:一[样樣]|相同)的?(?=[呀哦啊呢。！!…]*$)', '在一起', target)
+        apply("companionship_sense", re.sub(r'^(?:是)?(?:一[样樣]|相同)的?(?=[呀哦啊呢。！!…]*$)', '在一起', target))
     if omitted_provider(source, context) and re.search(r'(?:優|やさ)しく言ってもらえると思った', source):
-        target = re.sub(r'(?:我)?((?:还)?以为)[他她]会(?:很|更)?温柔地?(?:对我|跟我|和我)(?:说话|说)',
-                        r'\1能听到温柔的话', target)
+        apply("omitted_provider", re.sub(r'(?:我)?((?:还)?以为)[他她]会(?:很|更)?温柔地?(?:对我|跟我|和我)(?:说话|说)',
+                                         r'\1能听到温柔的话', target))
     if climax_with_partner(source, context):
         motion = r'一起[去走]' if re.search(r'行って.{0,12}一緒に', source) else r'一起走'
-        target = re.sub(motion + r'(?=(?:吧|啦|吗|嘛|了)?(?:[。！？?？，、.…\s]|$))', '一起高潮', target)
+        apply("contextual_action_with_partner",
+              re.sub(motion + r'(?=(?:吧|啦|吗|嘛|了)?(?:[。！？?？，、.…\s]|$))', '一起高潮', target))
         if re.search(r'行って.{0,12}一緒に', source):
-            target = re.sub(r'[去走](?=(?:吧|啦|吗|嘛|了)?[，、,.…\s]+(?:和|跟|与)[我你]一起)', '高潮', target)
-    target = normalize_countdown_climax(source, target, context)
-    target = normalize_sleepy_expression(source, normalize_ear_preference(source, target, context))
-    return normalize_service_translation(source, target, context)
+            apply("contextual_action_with_partner",
+                  re.sub(r'[去走](?=(?:吧|啦|吗|嘛|了)?[，、,.…\s]+(?:和|跟|与)[我你]一起)', '高潮', target))
+    apply("contextual_countdown_action", normalize_countdown_climax(source, target, context))
+    apply("listener_preference", normalize_ear_preference(source, target, context))
+    apply("sleepy_expression", normalize_sleepy_expression(source, target))
+    apply("service_phrase_or_currency", normalize_service_translation(source, target, context))
+    return target
 
 
 def normalize_countdown_climax(source: str, target: str, context: str) -> str:
@@ -136,6 +146,21 @@ def normalize_participants(source: str, target: str) -> str:
             and not re.search(r'私|わたし|僕|ぼく|俺|彼|彼女|君|あなた|お客様|お兄さん',source)):
         target=re.sub(r'([让令使])[我他她](?:的)?(?=身子|身体|浑身)',r'\1',target)
     return target
+
+
+def normalize_model_translation(source: str, target: str, context: str) -> tuple[str, list[dict]]:
+    changes = []
+    participants = normalize_participants(source, target)
+    if participants != target:
+        changes.append({"reason": "omitted_participant", "before": target, "after": participants})
+    normalized = normalize_contextual_actions(source, participants, context, changes=changes)
+    return normalized, changes
+
+
+def blocking_meaning_errors(source: str, target: str, context: str = '') -> list[str]:
+    # 腰を上げる can also describe standing up. The local wording cannot settle it.
+    return [issue for issue in meaning_errors(source, target, context)
+            if issue != "local_motion_changed_to_standing"]
 
 
 def uncertain_source(row: dict) -> bool:

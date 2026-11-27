@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from pathlib import Path
 import re
 import unicodedata
+
+from .profiling import measure, timed as profile_timed
 
 REVIEW_VERSION = 4
 GAP_REVIEW_VERSION = 1
@@ -40,7 +45,32 @@ def isolated_short(segment: dict, segments: list[dict]) -> bool:
     return len(segment["text"]) <= 20 and min(before, after) >= 4 and max(before, after) >= 6
 
 
+_review_audio = ContextVar("review_audio", default=None)
+
+
+@contextmanager
+def reuse_review_audio():
+    # Bound memory even on long tracks. Keep distinct seeks and channel mixes exact.
+    decoder = lru_cache(maxsize=8)(_decode_window)
+    token = _review_audio.set(decoder)
+    try:
+        yield
+    finally:
+        _review_audio.reset(token)
+
+
+@profile_timed("review audio window requests")
 def decode_window(source: Path, start: float, end: float, *, channel: str | None = None):
+    decoder = _review_audio.get()
+    if decoder is not None and 0 < end - start <= 20:
+        audio = decoder(source, start, end, channel=channel)
+        audio.setflags(write=False)
+        return audio
+    return _decode_window(source, start, end, channel=channel)
+
+
+@profile_timed("review audio decodes")
+def _decode_window(source: Path, start: float, end: float, *, channel: str | None = None):
     import av
     import numpy as np
 
@@ -120,6 +150,8 @@ def restore_rejected_reviews(cache: dict, path: Path) -> None:
 
     candidates = []
     for row in cache['segments']:
+        if row.get("human_reviewed"):
+            continue
         previous = row.get('audio_review', {})
         original = row.get('original_asr')
         details = row.get('refinement', {})
@@ -195,9 +227,11 @@ class ReviewRecognizer:
                     pass
             print(f"Reviewing suspect audio with {label} ({device})...", flush=True)
             self.model_name = label
-            self.model = WhisperModel(name, device=device, compute_type=compute,
-                                      download_root=str(main.resolve_setting(self.config["download_root"])), local_files_only=local)
+            with measure("review model loads"):
+                self.model = WhisperModel(name, device=device, compute_type=compute,
+                                          download_root=str(main.resolve_setting(self.config["download_root"])), local_files_only=local)
 
+    @profile_timed("review model inference")
     def transcribe(self, audio, language: str, *, focus: tuple[float, float] | None = None, context: str = "") -> str:
         self._load_model()
         iterator, _ = self.model.transcribe(audio, language=language, beam_size=5, best_of=1,
@@ -213,6 +247,7 @@ class ReviewRecognizer:
                     words.append(word.word)
         return "".join(words).strip()
 
+    @profile_timed("review model inference")
     def timed(self, audio, language: str, *, context: str = '') -> list[dict]:
         from .transcript_refinement import recognition_fields
         self._load_model()
@@ -229,6 +264,7 @@ class ReviewRecognizer:
             context='カウントダウン。' if hinted else '',
         )
 
+    @profile_timed("review model inference")
     def short_clip(self, audio, *, context: str = '') -> list[dict]:
         """Decode one short Japanese window without seeking through it again."""
         from .transcript_refinement import recognition_fields
@@ -296,7 +332,7 @@ def review_gaps(source: Path, cache: dict, cache_path: Path, config: dict) -> li
     previous = cache.get("gap_review", {})
     if previous.get("version") == GAP_REVIEW_VERSION and previous.get("complete"):
         return []
-    if not previous or previous.get("version") != GAP_REVIEW_VERSION:
+    if "speech_regions" not in previous or previous.get("version") != GAP_REVIEW_VERSION:
         import av
         from faster_whisper.vad import get_speech_timestamps
         with av.open(str(source), metadata_errors='replace') as container:
@@ -304,27 +340,40 @@ def review_gaps(source: Path, cache: dict, cache_path: Path, config: dict) -> li
         audio = decode_window(source, 0, duration)
         speech = get_speech_timestamps(audio, threshold=.5, min_speech_duration_ms=150,
                                       min_silence_duration_ms=150, speech_pad_ms=80)
-        windows = gap_windows(cache["segments"], speech, duration)
-        backup = cache_path.with_name("task.before-gap-review.json")
-        if not backup.exists():
-            main.save_json(backup, cache)
-        previous = {"version": GAP_REVIEW_VERSION, "windows": windows, "next": 0, "added_ids": [], "complete": False}
+        if previous.get("version") != GAP_REVIEW_VERSION:
+            windows = gap_windows(cache["segments"], speech, duration)
+            backup = cache_path.with_name("task.before-gap-review.json")
+            if not backup.exists():
+                main.save_json(backup, cache)
+            previous = {"version": GAP_REVIEW_VERSION, "windows": windows, "next": 0, "added_ids": [], "complete": False}
+        previous["speech_regions"] = [(region["start"] / 16000, region["end"] / 16000) for region in speech]
         cache["gap_review"] = previous
         main.save_json(cache_path, cache)
         del audio
     recognizer = ReviewRecognizer(config)
     added = []
+    evidence = previous.setdefault("unresolved", [])
     try:
         for index in range(previous["next"], len(previous["windows"])):
             start, end = previous["windows"][index]
             print(f"Checking transcript gap {index + 1}/{len(previous['windows'])} ({main.console_time(start)})...", flush=True)
-            for row in recognizer.timed(decode_window(source, start, end), cache["language"]):
+            regions = [(a, b) for a, b in previous["speech_regions"] if a < end and b > start]
+            rows = recognizer.timed(decode_window(source, start, end), cache["language"])
+            candidates = []
+            for row in rows:
                 from .source_checks import artifact
                 left, right = max(start, start + row["start"]), min(end, start + row["end"])
-                if (right <= left or row["avg_logprob"] < -1 or row["no_speech_prob"] >= .6
-                        or artifact(row['text']) or row.get('compression_ratio', 0) > 2.4
-                        or not lexical_speech(row["text"])
-                        or any(min(right, old["end"]) - max(left, old["start"]) > .1 for old in cache["segments"])):
+                if (right <= left or any(min(right, old["end"]) - max(left, old["start"]) > .1 for old in cache["segments"])):
+                    continue
+                overlap = sum(max(0, min(right, b) - max(left, a)) for a, b in regions)
+                lexical = lexical_speech(row["text"]) and not artifact(row["text"])
+                if lexical and (overlap < .1 or row["avg_logprob"] < -1 or row["no_speech_prob"] >= .6):
+                    candidates.append({"start": left, "end": right, "text": row["text"],
+                                       "status": "wording_uncertain" if overlap >= .1 else "voice_unconfirmed",
+                                       "vad_overlap_seconds": round(overlap, 3),
+                                       "avg_logprob": row["avg_logprob"], "no_speech_prob": row["no_speech_prob"]})
+                if (overlap < .1 or row["avg_logprob"] < -1 or row["no_speech_prob"] >= .6
+                        or not lexical or row.get('compression_ratio', 0) > 2.4):
                     continue
                 if closing_phrase(row['text']):
                     clip = decode_window(source, left, right)
@@ -335,10 +384,20 @@ def review_gaps(source: Path, cache: dict, cache_path: Path, config: dict) -> li
                         **{key: row[key] for key in ("avg_logprob", "no_speech_prob", "compression_ratio") if key in row},
                         "words": [{**word, "start": word["start"] + start, "end": word["end"] + start}
                                   for word in row.get("words", [])],
-                        "gap_review": {"version": GAP_REVIEW_VERSION, "avg_logprob": row["avg_logprob"], "no_speech_prob": row["no_speech_prob"]}}
+                        "gap_review": {"version": GAP_REVIEW_VERSION, "avg_logprob": row["avg_logprob"],
+                                       "no_speech_prob": row["no_speech_prob"], "vad_overlap_seconds": round(overlap, 3)}}
                 cache["segments"].append(item)
                 added.append(item)
                 previous["added_ids"].append(item["id"])
+            addressed = cache["segments"] + [item for item in candidates if item["status"] == "wording_uncertain"]
+            for a, b in regions:
+                # A padded tail of the preceding cue is not a separate voice candidate.
+                if any(min(b, old["end"]) > max(a, old["start"]) for old in addressed):
+                    continue
+                left, right = max(start, a), min(end, b)
+                if right - left >= .1:
+                    candidates.append({"start": left, "end": right, "text": "", "status": "wording_uncertain"})
+            evidence.extend(candidates)
             cache["segments"].sort(key=lambda row: (row["start"], row["end"], row["id"]))
             previous["next"] = index + 1
             main.save_json(cache_path, cache)
@@ -363,7 +422,7 @@ def review_task(source: Path, cache: dict, cache_path: Path, config: dict) -> li
 
     candidates = []
     for segment in cache["segments"]:
-        if is_pure_emoji(segment["text"]):
+        if segment.get("human_reviewed") or is_pure_emoji(segment["text"]):
             continue
         previous = segment.get("audio_review", {})
         if previous.get('status') == 'omitted':
@@ -411,7 +470,8 @@ def review_task(source: Path, cache: dict, cache_path: Path, config: dict) -> li
             last = min(len(audio), round((segment["end"] - clip_start) * 16000))
             speech = speech_seconds(audio[first:last], threshold=.5) if reason in {'isolated_short', 'closing_phrase'} else speech_seconds(audio[first:last])
             review = {"version": REVIEW_VERSION, "attempts": segment.get("audio_review", {}).get("attempts", 0) + 1,
-                      "reason": reason, "speech_seconds": round(speech, 3)}
+                      "reason": reason, "speech_seconds": round(speech, 3),
+                      "input_text": segment["text"], "input_span": [segment["start"], segment["end"]]}
             segment.setdefault("original_asr", {key: segment[key] for key in ("text", "start", "end")})
             segment.pop("needs_audio_review", None)
             if reason == 'closing_phrase':
@@ -440,6 +500,9 @@ def review_task(source: Path, cache: dict, cache_path: Path, config: dict) -> li
                 elif reason == "isolated_short" and speech < .1 and not lexical_speech(text):
                     review["status"] = "omitted"
                     review["note"] = "No speech evidence; local window recognition found no lexical dialogue."
+                elif (text and text != segment["text"] and speech < .1
+                      and reason in {"isolated_short", "context_mismatch"}):
+                    review.update(status="unresolved", note="Weak acoustic evidence did not support replacing the retained wording.")
                 elif text and not unsafe_replacement(segment['text'], text):
                     if text != segment["text"]:
                         segment["text"] = text

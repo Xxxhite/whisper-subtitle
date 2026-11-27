@@ -264,7 +264,8 @@ def original_segments(cache: dict) -> list[dict]:
 
 
 def _clear_translation(row: dict) -> None:
-    for key in ('zh', 'model_zh', 'translation_text', 'translation_fragment', 'rule_input_signature', 'rule_matches', 'glossary_terms', 'format_normalized'):
+    for key in ('zh', 'model_zh', 'translation_text', 'translation_fragment', 'rule_input_signature', 'rule_matches',
+                'glossary_terms', 'format_normalized', 'translation_rewrites'):
         row.pop(key, None)
 
 

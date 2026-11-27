@@ -148,6 +148,7 @@ class RuleBook:
     def prepare(self, cache: dict, *, partial_speech: bool = False) -> int:
         entries = self._reviewed_lines(cache)
         reviewed = {(e["id"], e["asr"]): e for e in entries if "asr" in e}
+        matched_reviews = set()
         gaps = [dict(id=e["id"], start=e["start"], end=e["end"], text=e["source"],
                      zh=e["zh"], reviewed_gap=True, **({"opening_for": e["opening_for"]} if "opening_for" in e else {}))
                 for e in entries if e.get("kind") == "gap"]
@@ -180,6 +181,8 @@ class RuleBook:
                 for key, expected in zip(("start", "end"), entry["match_span"], strict=True)
             ):
                 entry = None
+            if entry:
+                matched_reviews.add((entry["id"], entry["asr"]))
             reviewed_span = entry.get("speech_span") if entry else None
             if entry and entry.get("kind") == "timing":
                 entry = None
@@ -214,6 +217,7 @@ class RuleBook:
                 refreshed += int(bool(row.get("zh")))
                 row.pop("zh", None)
                 row.pop("model_zh", None)
+                row.pop("translation_rewrites", None)
             row.update(translation_text=working, glossary_terms=terms, rule_input_signature=signature, rule_matches=hits)
             row.pop("review_uncertainty", None)
             row.pop("reviewed_speech_span", None)
@@ -229,11 +233,13 @@ class RuleBook:
                     row["review_uncertainty"] = entry["uncertainty"]
                 self.store(row, entry["zh"], cache["language"])
                 row.pop("model_zh", None)
+                row.pop("translation_rewrites", None)
                 row["human_reviewed"] = True
             else:
                 row.pop("human_reviewed", None)
             if fragment and fragment["mode"] in {"unclear", "omit"}:
                 row.pop("model_zh", None)
+                row.pop("translation_rewrites", None)
                 row.pop("needs_audio_review", None)
                 if fragment["mode"] == "unclear":
                     row["zh"] = "〔听不清〕"
@@ -241,6 +247,19 @@ class RuleBook:
                     row.pop("zh", None)
             elif not entry and row.get("zh"):
                 self.store(row, row.get("model_zh", row["zh"]), cache["language"])
+        unmatched = [entry for key, entry in reviewed.items() if key not in matched_reviews]
+        if unmatched:
+            by_id = {row["id"]: row for row in cache["segments"]}
+            cache["unmatched_reviewed"] = []
+            for entry in unmatched:
+                current = by_id.get(entry["id"], {})
+                start, end = entry.get("speech_span") or entry.get("match_span") or (current.get("start"), current.get("end"))
+                cache["unmatched_reviewed"].append({
+                    "id": entry["id"], "start": start, "end": end,
+                    "text": current.get("text", ""), "expected_asr": entry["asr"],
+                })
+        else:
+            cache.pop("unmatched_reviewed", None)
         return refreshed
 
     def store(self, row: dict, text: str, language: str) -> None:

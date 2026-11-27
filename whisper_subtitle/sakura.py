@@ -13,6 +13,7 @@ import unicodedata
 from difflib import SequenceMatcher
 from urllib import error, request
 
+from .profiling import timed
 
 LEGACY_SYSTEM_PROMPT = (
     "You are a visual novel translation model. Translate Japanese into fluent "
@@ -152,8 +153,8 @@ def validate_translations(lines: list[str], translations: list[str], *,
     for index, (source, translated) in enumerate(pairs):
         context = source_context if isinstance(source_context, str) else source_context[index] if aligned else ''
         from .source_checks import artifact
-        from .translation_checks import meaning_errors
-        issues = meaning_errors(source, translated, context)
+        from .translation_checks import blocking_meaning_errors
+        issues = blocking_meaning_errors(source, translated, context)
         if issues:
             raise MeaningError(f"Sakura changed the source meaning ({', '.join(issues)}); the response was rejected.")
         if contains_emoji(translated) and not contains_emoji(source):
@@ -324,6 +325,7 @@ class SakuraServer:
         self.process = None
         self.log = None
         self.base_url = ""
+        self.translation_rewrites = {}
         self.log_path = root / ".cache" / f"sakura-server-{os.getpid()}.log"
         # Local transcript requests must bypass proxies and redirects.
         self.opener = request.build_opener(request.ProxyHandler({}), NoRedirect)
@@ -447,6 +449,7 @@ class SakuraServer:
                 result.append(" ".join(translated))
             return result
 
+    @timed("Sakura requests")
     def _translate(self, lines: list[str], history: list[str], glossary: str, *, attempt: int, source_context: str,
                    check_history: list[str] | None = None, check_source_context: str | list[str] | None = None) -> list[str]:
         system = SYSTEM_PROMPT
@@ -495,12 +498,18 @@ class SakuraServer:
         if text.startswith("```") and text.endswith("```"):
             text = "\n".join(text.splitlines()[1:-1])
         translated = [line.strip() for line in text.splitlines() if line.strip()]
+        rewrites = []
         if len(lines)==len(translated):
-            from .translation_checks import normalize_contextual_actions, normalize_participants
-            translated = [normalize_contextual_actions(source, normalize_participants(source, target), line_context)
-                          for source, target, line_context in zip(lines, translated, contexts)]
+            from .translation_checks import normalize_model_translation
+            results = [normalize_model_translation(source, target, line_context)
+                       for source, target, line_context in zip(lines, translated, contexts)]
+            translated = [target for target, _ in results]
+            rewrites = [changes for _, changes in results]
         validate_translations(lines, translated, history=history if check_history is None else check_history,
                               source_context=source_context if check_source_context is None else check_source_context)
+        for source, target, changes in zip(lines, translated, rewrites):
+            if changes:
+                self.translation_rewrites[source, target] = changes
         return translated
 
     def stop(self) -> None:

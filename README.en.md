@@ -87,11 +87,13 @@ Sakura supports Japanese-to-Chinese translation. Selecting it defaults implicit 
 | `--quality` / `-q` | `high` (default) or faster `normal` |
 | `--translator` | `api` (default), `auto` (same routing as API), or `sakura` |
 | `--original` / `--transcribe-only` | Also export the source / export only the source |
+| `--raw` / `--reviewed` | Also export first-pass ASR / the prepared source text |
 | `--separate` / `-s`, `--vocals` / `-v` | Separate vocals / separate and export vocals |
 | `--quiet` / `-Q` | Hide sentence text; retain progress and errors |
 | `--output-dir` | Set the output directory |
 | `--dict` | Select a terminology dictionary |
 | `--report` | Also write a `.quality.csv` review report |
+| `--profile` | Print stage times and counts for model loads, review decodes, and translation requests |
 
 List every argument:
 
@@ -118,13 +120,23 @@ D:\audio\sample.zh.lrc
 | `--transcribe-only` | `.original.*` in the selected format(s), LRC by default |
 | `-v` | Also `.vocals.wav` |
 | `--report` | Also `.quality.csv` |
+| `--raw --reviewed --format srt` | Also write `.raw.srt` and `.reviewed.srt` alongside `.zh.srt` |
+
+`.raw.*` captures the original words and timestamps of first-pass ASR. Legacy tasks
+without an exact snapshot print a message and skip this export. `.reviewed.*` is
+written after translation completes and shows the source prepared after review and
+dictionary pre-rules, including entries resolved by human review or local number
+rendering. `--original` keeps its existing behavior and can include recovered
+entries when using a legacy cache. The two new exports keep any existing files
+with the same names. Use `--output-dir` to write another copy.
 
 Source subtitles retain the input language. Outputs use the input basename and replace files with the same name and format. Change the location with `--output-dir "D:\subtitles"`.
 
 Task progress is saved under the project's `.cache/`. Rerun the same command to reuse recognition and resume translation. Press `Ctrl+C` to stop. The initial transcript is saved when recognition finishes; interrupting it earlier restarts recognition on the next run.
 
 - `--retranslate`: translate again using the existing transcript.
-- `--force-transcribe`: transcribe again and reset the task's translations.
+- `--force-transcribe`: transcribe again and reset the task's translations. The
+  previous task is backed up when the new transcription succeeds.
 - Change output format or directory: reuse recognition and translations.
 - Edit the dictionary: rerun the normal command to refresh affected entries only.
 

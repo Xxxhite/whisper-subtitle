@@ -20,6 +20,19 @@ def findings(cache: dict, exported: list[dict]) -> list[dict]:
                        "detail": detail})
     from opencc import OpenCC
     converter = OpenCC("t2s")
+    for row in cache.get("unmatched_reviewed", []):
+        add(row, "human_review_not_matched",
+            f"Review entry did not match the current text and required timing. Expected ASR: {row['expected_asr']}")
+    for candidate in cache.get("gap_review", {}).get("unresolved", []):
+        status = candidate["status"]
+        overlap = candidate.get("vad_overlap_seconds")
+        detail = ("The candidate lies outside reliable voice activity; check the audio."
+                  if status == "voice_unconfirmed" else
+                  "Voice activity was detected, but review did not establish reliable wording.")
+        if overlap is not None:
+            detail += f" Voice activity overlap: {overlap:.3f}s."
+        add({"id": "", "start": candidate["start"], "end": candidate["end"], "text": ""}, "gap_" + status,
+            detail + (f" ASR candidate: {candidate['text']}" if candidate["text"] else ""))
     for row in cache["segments"]:
         from .source_checks import artifact, implausible_duplicate
         issue = artifact(row['text'])
@@ -90,6 +103,12 @@ def findings(cache: dict, exported: list[dict]) -> list[dict]:
             add(row, "filtered_emoji", "Pure emoji recognition result excluded from Chinese subtitles.", "info")
             continue
         review = row.get("audio_review", {})
+        if "input_text" in review and review.get("recognized_text", review["input_text"]) != review["input_text"]:
+            start, end = review["input_span"]
+            add(row, "audio_review_candidate",
+                f"{review['reason']} ({review['status']}, {start:.2f}–{end:.2f}s). "
+                f"Before: {review['input_text']} | Candidate: {review['recognized_text']}",
+                "info" if review["status"] == "reviewed" else "warning")
         if review.get("status") == "omitted":
             add(row, "omitted_audio_region", review.get("note", "Audio review found no usable speech."), "info")
             continue
@@ -111,9 +130,19 @@ def findings(cache: dict, exported: list[dict]) -> list[dict]:
         elif short.get('status') == 'uncertain':
             add(row, 'short_speech_uncertain', 'Short-line review lacked reliable two-model agreement; existing wording was retained.', 'info')
         if row.get("gap_review"):
-            add(row, "gap_speech_recovered", "Speech was recovered from an untranscribed gap; verify the new wording.", "info")
-            if row["gap_review"].get("avg_logprob", 0) < -.5:
-                add(row, "low_confidence_recovery", "Recovered wording has low recognition confidence; review homophones and context.")
+            gap_review = row["gap_review"]
+            overlap = gap_review.get("vad_overlap_seconds")
+            detail = "Speech was recovered from an untranscribed gap; verify the new wording."
+            if overlap is not None:
+                detail += f" Voice activity overlapped {overlap:.3f}s of the candidate."
+            add(row, "gap_speech_recovered", detail, "info")
+            weak_tokens = [f"{word['word']} at {word['start']:.2f}s" for word in row.get("words", [])
+                           if word.get("probability", 1) < .4]
+            if gap_review.get("avg_logprob", 0) < -.5 or gap_review.get("no_speech_prob", 0) >= .45 or weak_tokens:
+                detail = "Recovered wording has weak recognition evidence; review homophones and context."
+                if weak_tokens:
+                    detail += " Weak tokens: " + ", ".join(weak_tokens[:6]) + "."
+                add(row, "low_confidence_recovery", detail)
         if row.get('sound_review'):
             add(row, 'directional_sound_recovered', 'Two local models confirmed this repeated sound effect in an uncovered stereo interval.', 'info')
         from .transcript_refinement import low_confidence
@@ -157,9 +186,14 @@ def findings(cache: dict, exported: list[dict]) -> list[dict]:
             continue
         from .translation_checks import meaning_errors, context_for
         for meaning in meaning_errors(source_text(row), target, context_for(row, cache['segments'])):
-            add(row, 'translation_' + meaning, 'A source-conditioned check found a changed relationship or clause type.')
+            add(row, 'translation_' + meaning, 'Check this possible change in meaning against the source and context.')
+        for change in row.get("translation_rewrites", []):
+            add(row, "translation_rewritten", f"{change['reason']}. Before: {change['before']} | After: {change['after']}", "info")
         if any(row.get("rule_matches", {}).values()):
-            add(row, "dictionary_rules_applied", "See rule_ids for the matching rules.", "info")
+            detail = "See rule_ids for the matching rules."
+            if row["rule_matches"].get("post") and row.get("model_zh"):
+                detail += f" Before post-rules: {row['model_zh']} | Export input: {target}"
+            add(row, "dictionary_rules_applied", detail, "info")
         if row.get("format_normalized"):
             add(row, "format_normalized", "Whitespace or redundant comma/full-stop formatting was cleaned.", "info")
         protected = []
@@ -211,6 +245,10 @@ def findings(cache: dict, exported: list[dict]) -> list[dict]:
     for previous, row in zip(exported, exported[1:]):
         if previous["end"] > row["start"]:
             add(row, "overlapping_timing", "Export overlaps the preceding subtitle.")
+    exported_gap_ids = {row["id"] for row in exported if row.get("reviewed_gap")}
+    for gap in cache.get("reviewed_gaps", []):
+        if gap["id"] not in exported_gap_ids:
+            add(gap, "human_reviewed_gap_not_exported", "A reviewed gap did not survive timing checks or subtitle grouping.")
     for row in exported:
         if row.get("reviewed_gap"):
             add(row, "human_reviewed_gap", "A reviewed subtitle restores an utterance in an uncovered interval.", "info")
