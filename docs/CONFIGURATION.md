@@ -155,7 +155,7 @@ Prepare these resources, or change their paths under `sakura`:
 | `batch_size` | 8 subtitle entries |
 | `startup_timeout_seconds` | 180 seconds |
 | `timeout_seconds` | 180 seconds per request |
-| `glossary` | Legacy global hints, one `source->translation # note` per line; prefer the shared dictionary for routine edits |
+| `glossary` | Legacy global hints, one `source->translation # note` per line. Use the local dictionary for routine edits |
 
 ```powershell
 python main.py "sample.mp4" --translator sakura
@@ -215,7 +215,7 @@ Top-level settings:
 | --- | --- |
 | `output_dir` | `source`; use the input media directory, or set a directory path |
 | `quiet` | `false`; `true` hides sentence logs while keeping progress and errors |
-| `dictionary_file` | `dictionary.json`; see the [dictionary guide](DICTIONARY.md) |
+| `dictionary_file` | Optional local `dictionary.json`. A custom path must exist. See the [dictionary guide](DICTIONARY.md) |
 | `merge_repeated_sounds` | `true`; combine adjacent repetitions of recognized sound effects |
 | `minimum_subtitle_seconds` | 0.8; set to 0 to disable minimum-duration extension |
 | `format_cleanup` | `true`; clean whitespace and redundant punctuation in translations |

@@ -9,7 +9,6 @@ whisper-subtitle/
     *.py                   Recognition, translation, and subtitle helpers
   requirements.txt         Python dependencies
   config.example.json      Shared configuration template
-  dictionary.json          Shared, editable translation glossary
   dictionary.example.json  Disabled examples for custom rules
   docs/                    Configuration, dictionary, and project guides
   prompts/                 Japanese API guidelines and source records
@@ -46,6 +45,7 @@ from version control:
 | Path | Contents |
 | --- | --- |
 | `config.json` | Personal settings and API key |
+| `dictionary.json` | Optional personal glossary and translation rules |
 | `.venv/` | Installed Python environment |
 | `models/` | Downloaded/copied Whisper, Sakura, and separation models |
 | `runtime/cuda/`, `runtime/llama/`, `runtime/separate/` | GPU libraries and optional executables |
@@ -55,8 +55,8 @@ from version control:
 | `__pycache__/` | Regenerable Python bytecode |
 
 Generated media/subtitles, candidate term files, quality reports, and automatic
-dictionary backups are ignored as well. The shared dictionary and its source/license records are
-versioned; review any personal additions before committing them.
+dictionary backups are ignored as well. The disabled dictionary example and
+third-party source and license records are versioned.
 
 On another computer, follow the installation instructions in [README.md](../README.md)
 to recreate `.venv/` and `config.json`. Whisper models download into `models/` when

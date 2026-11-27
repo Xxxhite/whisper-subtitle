@@ -2,6 +2,7 @@
 /config.json
 /config.*.json
 !/config.example.json
+/dictionary.json
 .env
 .env.*
 !.env.example

@@ -188,7 +188,7 @@ def export_candidates(candidates: list[dict], json_path: Path, csv_path: Path) -
     write_json(json_path, data)
 
 
-def add_terms(candidate_path: Path, dictionary_path: Path) -> tuple[int, int, Path | None]:
+def add_terms(candidate_path: Path, dictionary_path: Path, *, create: bool = False) -> tuple[int, int, Path | None]:
     if candidate_path.resolve() == dictionary_path.resolve():
         raise ValueError("The candidate file must be different from the active dictionary.")
     candidates = json.loads(candidate_path.read_text(encoding="utf-8-sig"))
@@ -200,8 +200,15 @@ def add_terms(candidate_path: Path, dictionary_path: Path) -> tuple[int, int, Pa
         raise ValueError('No enabled candidates. Review the terms JSON and set selected entries to "enabled": true.')
     if any(rule.get("language") != "ja" for rule in approved):
         raise ValueError('Imported candidates must specify "language": "ja".')
-    original = dictionary_path.read_bytes()
-    data = json.loads(original.decode("utf-8-sig"))
+    try:
+        original = dictionary_path.read_bytes()
+    except FileNotFoundError:
+        if not create:
+            raise
+        original = None
+    data = json.loads(original.decode("utf-8-sig")) if original is not None else {
+        "version": 1, "pre": [], "glossary": [], "post": [],
+    }
     RuleBook(data)
     glossary = data.setdefault("glossary", [])
     ids = {rule["id"] for stage in ("pre", "glossary", "post") for rule in data.get(stage, [])}
@@ -223,7 +230,9 @@ def add_terms(candidate_path: Path, dictionary_path: Path) -> tuple[int, int, Pa
     RuleBook(data)
     if not added:
         return 0, skipped, None
-    backup = dictionary_path.with_name(dictionary_path.stem + ".before-terms-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8] + dictionary_path.suffix)
-    backup.write_bytes(original)
+    backup = None
+    if original is not None:
+        backup = dictionary_path.with_name(dictionary_path.stem + ".before-terms-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8] + dictionary_path.suffix)
+        backup.write_bytes(original)
     write_json(dictionary_path, data)
     return added, skipped, backup

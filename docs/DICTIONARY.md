@@ -2,22 +2,30 @@
 
 [Quick start](../README.en.md) · [Configuration](CONFIGURATION.md)
 
-The application reads `dictionary.json` by default. It contains Japanese-to-Chinese
-glossary hints adapted from GalTransl, terms curated during subtitle review, and
-standalone repeated-sound hints. The `pre` and `post` stages start empty.
-`dictionary.example.json` provides disabled examples for custom rules.
+The application reads an optional local `dictionary.json`. A fresh checkout starts
+with an empty dictionary. To customize it, copy `dictionary.example.json` to
+`dictionary.json`, then edit and enable the rules you want. Git ignores the
+local file. Use `--dict` to select another existing dictionary.
 
-## Included glossary
+If you are updating from a release that tracked `dictionary.json`, back up any
+copy you want to keep before updating and restore it as your local file afterward.
+The last shared dictionary is available in commit `0a1aced`.
 
-The glossary covers forms of address, character archetypes, game/fantasy terms,
-audio-work vocabulary, and an adult-context subset for ASMR material. Matching
-Japanese entries receive the hints with either API or Sakura translation.
+## Legacy glossary
 
-Edit preferred translations in `dictionary.json`, set an entry's `enabled` to
-`false` to disable it, or replace `glossary` with `[]` to disable all hints. The
-GalTransl adult-context entries use IDs beginning with `galtransl-asmr-` or
-`galtransl-asmr-alias-`. Curated terms use `review-ja-`; repeated sounds use
-`review-sound-`.
+If you keep the old dictionary, you can edit preferred translations, set an
+entry's `enabled` to `false`, or replace `glossary` with `[]` to disable all hints.
+The GalTransl adult-context entries use IDs beginning with `galtransl-asmr-` or
+`galtransl-asmr-alias-`. Curated terms use `review-ja-` and repeated sounds use
+`review-sound-`. Matching Japanese rules work with both API and Sakura translation.
+
+Local `review-asmr-` entries can cover ear cleaning tools, ear anatomy, whispered
+speech, sleep-focused dialogue, and recording triggers. The
+`review-sound-asmr-` entries supply short Chinese sound hints for standalone
+repetitions. Preferred translations and notes are curated for this glossary.
+Usage references include [Green Bell's ear-pick catalog](https://greenbell.ne.jp/product-list/earpick/),
+[a Japanese study of ASMR sound sources](https://www.interaction-ipsj.org/proceedings/2020/data/pdf/3A-06.pdf),
+and [Asuka Hina's ASMR recording notes](https://www.youtube.com/watch?v=ultO5X5SIEU).
 
 The upstream snapshot, attribution, adaptation notes, and license remain in
 [third_party/galtransl](../third_party/galtransl/README.md). That snapshot is a
@@ -107,7 +115,7 @@ Successful batches are checkpointed in `.cache/<file-content-hash>/terms-state.j
 python main.py --add-terms "D:\video\sample.terms.json"
 ```
 
-Import requires no media argument and uses the default `dictionary.json`, or the file selected with `--dict`. It imports only enabled Japanese glossary candidates. Existing matching terms are skipped; conflicting translations stop the import before changing the dictionary. To change a conflicting preferred translation, edit the active dictionary directly. Each successful import that adds terms saves an exact backup next to the dictionary as `dictionary.before-terms-<timestamp>-<suffix>.json`.
+Import requires no media argument and uses the default `dictionary.json`, or the file selected with `--dict`. The first import can create the default local file. It imports only enabled Japanese glossary candidates. Existing matching terms are skipped and conflicting translations stop the import before changing the dictionary. To change a conflicting preferred translation, edit the active dictionary directly. An import that adds terms to an existing dictionary saves an exact backup next to it as `dictionary.before-terms-<timestamp>-<suffix>.json`.
 
 Run the usual subtitle command afterward. Only entries affected by the new glossary are translated again; transcription is reused.
 

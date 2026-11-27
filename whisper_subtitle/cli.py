@@ -600,6 +600,13 @@ def parse_translations(content: str, expected: set[int]) -> dict[int, str]:
     return result
 
 
+def load_dictionary(config: dict, *, cleanup: bool = True) -> RuleBook:
+    path = resolve_setting(config["dictionary_file"])
+    if path == resolve_setting(DEFAULTS["dictionary_file"]) and not path.exists():
+        return RuleBook(cleanup=cleanup)
+    return RuleBook.load(path, cleanup=cleanup)
+
+
 def generate_terms(source: Path, cache_path: Path, destination: Path, config: dict, file_hash: str) -> Path:
     from .terminology import export_candidates, extract, transcript_rows
     json_path = destination / f"{source.stem}.terms.json"
@@ -612,7 +619,7 @@ def generate_terms(source: Path, cache_path: Path, destination: Path, config: di
         cache = json.loads(cache_path.read_text(encoding="utf-8-sig"))
         if not isinstance(cache, dict) or cache.get("version") != 1 or cache.get("file_hash") != file_hash:
             raise ValueError("The cached transcript does not match this media file.")
-        book = RuleBook.load(resolve_setting(config["dictionary_file"]))
+        book = load_dictionary(config)
         rows = transcript_rows(cache, book)
         print(f"Extracting candidate terms from {len(rows)} cached Japanese entries using API...", flush=True)
         options = config["translation"]
@@ -818,7 +825,7 @@ def translate(cache: dict, cache_path: Path, config: dict, retranslate: bool) ->
             cache.pop("retranslate_pending", None)
         save_json(cache_path, cache)
     try:
-        book = RuleBook.load(resolve_setting(config["dictionary_file"]), cleanup=config["format_cleanup"])
+        book = load_dictionary(config, cleanup=config["format_cleanup"])
         refreshed = book.prepare(cache, partial_speech=options["backend"] in {"sakura", "api"})
     except DictionaryError as exc:
         raise AppError(str(exc)) from exc
@@ -1059,7 +1066,10 @@ def _run(args: argparse.Namespace) -> Path:
         from .terminology import add_terms
         dictionary_path = resolve_setting(config["dictionary_file"])
         try:
-            added, skipped, backup = add_terms(args.add_terms.expanduser().resolve(), dictionary_path)
+            added, skipped, backup = add_terms(
+                args.add_terms.expanduser().resolve(), dictionary_path,
+                create=dictionary_path == resolve_setting(DEFAULTS["dictionary_file"]),
+            )
         except (ValueError, OSError) as exc:
             raise AppError(f"Could not import candidate terms: {exc}") from exc
         print(f"Imported {added} terms; skipped {skipped} existing terms. Dictionary: {dictionary_path}", flush=True)
